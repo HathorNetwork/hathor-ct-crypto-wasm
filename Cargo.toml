@@ -1,6 +1,6 @@
 [package]
 name = "hathor-ct-crypto-wasm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Browser-compatible (wasm-bindgen) build of the Hathor confidential-transaction crypto primitives."
@@ -12,16 +12,17 @@ sha2 = "0.10"
 hex = "0.4"
 thiserror = "1"
 wasm-bindgen = "0.2"
+# Used by `rangeproof::create_range_proof` (random nonce when the
+# caller doesn't supply one) and `ecdh::generate_*` helpers. The
+# wasm32 target routes its CSPRNG through `getrandom`'s `js` feature
+# below, which `rand`'s `OsRng` falls back to via `getrandom`.
+rand = "0.8"
 
 # Required by the wasm32 target so the pulled-in crates that need a
-# CSPRNG (rand, secp256k1) can call `Math.random()`-backed `getrandom`.
+# CSPRNG (rand, secp256k1, our own range-proof nonce generator) can
+# call `Math.random()`-backed `getrandom`.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
-
-# Native test deps — used by `cargo test --target $HOST` for the
-# generators/pedersen unit tests below the wasm-bindgen surface.
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-rand = "0.8"
 
 [lib]
 name = "hathor_ct_crypto_wasm"

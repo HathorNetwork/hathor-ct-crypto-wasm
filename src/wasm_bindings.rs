@@ -1,22 +1,29 @@
 //! Browser-compatible bindings for the Hathor confidential-transaction crypto.
 //!
-//! This module exposes the subset of primitives needed to *verify* shielded
-//! commitments client-side (e.g. in the block explorer's "view tx unblinded"
-//! path): given the cleartext value/token plus the value-blinding-factor
-//! (and asset-blinding-factor for FullShielded), recompute the on-chain
-//! Pedersen commitment and let JS compare bytes.
+//! Two scoped surfaces:
 //!
-//! Range-proof rewind, ECDH and surjection-proof creation are intentionally
-//! out of scope here — anyone holding cleartext value/vbf/abf already has
-//! the rewound output, so those operations are unnecessary on the browser
-//! side and would only inflate the WASM artifact.
+//! 1. **Verifier** (since 0.1.0) — `createCommitment`,
+//!    `createAssetCommitment`, `deriveTag`, `deriveAssetTag`,
+//!    `htrAssetTag`. The block explorer's "view tx unblinded" path
+//!    uses these to confirm a shared `(value, vbf, abf?)` opens to
+//!    the on-chain commitment.
 //!
-//! Sibling crate `hathor-ct-crypto` ships the Node (NAPI) build with the
-//! full primitive surface. Keep this file's API behaviorally identical
-//! to the equivalent functions in
-//! `hathor-ct-crypto/src/napi_bindings.rs` so a JS provider can choose
-//! between them at runtime via the wallet-lib `IShieldedCryptoProvider`
-//! interface without surface drift.
+//! 2. **Auditor rewind** (since 0.2.0) — `rewindAmountShieldedOutput`,
+//!    `rewindFullShieldedOutput`, `deriveEcdhSharedSecret`. The
+//!    `shielded-outputs-audit` browser app uses these to recover
+//!    `(value, vbf, abf?, tokenUid)` from a scan xpriv + on-chain
+//!    output. The xpriv stays in the browser; nothing crosses the
+//!    network.
+//!
+//! Surjection-proof creation, signing, and balancing-blinding-factor
+//! computation stay in `@hathor/ct-crypto-node` — those are wallet
+//! responsibilities, not browser ones.
+//!
+//! Sibling crate `hathor-ct-crypto` ships the Node (NAPI) build with
+//! the full primitive surface. Keep this file's API behaviorally
+//! identical to the equivalent functions in
+//! `hathor-ct-crypto/src/napi_bindings.rs` so a JS consumer can pick
+//! between them at runtime without surface drift.
 
 use secp256k1_zkp::{Generator, Tweak};
 use wasm_bindgen::prelude::*;
@@ -123,4 +130,155 @@ pub fn create_trivial_commitment(amount: u64, generator: &[u8]) -> Result<Vec<u8
     let gen = parse_generator(generator)?;
     let c = crate::pedersen::create_trivial_commitment(amount, &gen).map_err(to_js_err)?;
     Ok(c.serialize().to_vec())
+}
+
+// ─── Auditor rewind surface (0.2.0) ──────────────────────────────────
+//
+// The high-level `rewindAmountShieldedOutput` / `rewindFullShieldedOutput`
+// entry points combine ECDH + nonce derivation + range-proof rewind into a
+// single call — same behavior as
+// `hathor-ct-crypto/src/napi_bindings.rs:rewind_amount_shielded_output` and
+// the matching `rewind_full_shielded_output`. JS consumers don't need to
+// touch the intermediate primitives.
+//
+// Result shape: a wasm-bindgen struct with cloneable byte-vector getters,
+// translated to a plain JS object with the same field names. Mirrors the
+// NAPI `RewoundAmountShieldedOutput` / `RewoundFullShieldedOutput`
+// shape exactly so the wallet-lib `IShieldedCryptoProvider` interface
+// resolves the same fields against either provider.
+
+/// Result of `rewindAmountShieldedOutput`. JS sees the fields as
+/// `{ value: bigint, blindingFactor: Uint8Array }` via the auto-generated
+/// getter / `toJSON` glue.
+#[wasm_bindgen(js_name = RewoundAmountShieldedOutput)]
+pub struct RewoundAmountShieldedOutput {
+    value: u64,
+    blinding_factor: Vec<u8>,
+}
+
+#[wasm_bindgen(js_class = RewoundAmountShieldedOutput)]
+impl RewoundAmountShieldedOutput {
+    #[wasm_bindgen(getter)]
+    pub fn value(&self) -> u64 {
+        self.value
+    }
+
+    #[wasm_bindgen(getter, js_name = blindingFactor)]
+    pub fn blinding_factor(&self) -> Vec<u8> {
+        self.blinding_factor.clone()
+    }
+}
+
+/// Result of `rewindFullShieldedOutput`. JS shape:
+/// `{ value: bigint, blindingFactor: Uint8Array, tokenUid: Uint8Array, assetBlindingFactor: Uint8Array }`.
+#[wasm_bindgen(js_name = RewoundFullShieldedOutput)]
+pub struct RewoundFullShieldedOutput {
+    value: u64,
+    blinding_factor: Vec<u8>,
+    token_uid: Vec<u8>,
+    asset_blinding_factor: Vec<u8>,
+}
+
+#[wasm_bindgen(js_class = RewoundFullShieldedOutput)]
+impl RewoundFullShieldedOutput {
+    #[wasm_bindgen(getter)]
+    pub fn value(&self) -> u64 {
+        self.value
+    }
+
+    #[wasm_bindgen(getter, js_name = blindingFactor)]
+    pub fn blinding_factor(&self) -> Vec<u8> {
+        self.blinding_factor.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = tokenUid)]
+    pub fn token_uid(&self) -> Vec<u8> {
+        self.token_uid.clone()
+    }
+
+    #[wasm_bindgen(getter, js_name = assetBlindingFactor)]
+    pub fn asset_blinding_factor(&self) -> Vec<u8> {
+        self.asset_blinding_factor.clone()
+    }
+}
+
+/// Compute the ECDH shared secret used to derive the rewind nonce.
+///
+/// Equivalent to libsecp256k1's `ecdh()` with the standard SHA-256 hash:
+/// `SHA256(version_byte || x_coordinate)`. JS rarely needs this directly
+/// — call `rewindAmountShieldedOutput` / `rewindFullShieldedOutput`
+/// instead — but exposing it matches the NAPI surface and lets advanced
+/// consumers compose their own flows.
+#[wasm_bindgen(js_name = deriveEcdhSharedSecret)]
+pub fn derive_ecdh_shared_secret(private_key: &[u8], peer_pubkey: &[u8]) -> Result<Vec<u8>, JsValue> {
+    let sk = crate::ecdh::parse_secret_key(private_key).map_err(to_js_err)?;
+    let pk = crate::ecdh::parse_public_key(peer_pubkey).map_err(to_js_err)?;
+    let secret = crate::ecdh::derive_ecdh_shared_secret(&sk, &pk);
+    Ok(secret.to_vec())
+}
+
+/// Rewind an AmountShielded output.
+///
+/// Given the recipient's scan privkey + the on-chain output's
+/// ephemeral pubkey + commitment + range proof + token UID, recovers
+/// the cleartext `value` and `blindingFactor`. ECDH derives a shared
+/// secret with the ephemeral pubkey; the secret seeds the range
+/// proof's rewind nonce; the nonce unlocks the encrypted (value, vbf)
+/// payload inside the proof.
+///
+/// Returns `null` if the output isn't addressed to this scan key
+/// (mismatched ECDH → wrong nonce → rewind fails). Throws on shape
+/// errors (malformed inputs).
+#[wasm_bindgen(js_name = rewindAmountShieldedOutput)]
+pub fn rewind_amount_shielded_output(
+    private_key: &[u8],
+    ephemeral_pubkey: &[u8],
+    commitment: &[u8],
+    range_proof: &[u8],
+    token_uid: &[u8],
+) -> Result<RewoundAmountShieldedOutput, JsValue> {
+    let tuid = parse_token_uid(token_uid)?;
+    let result = crate::ecdh::rewind_amount_shielded_output(
+        private_key,
+        ephemeral_pubkey,
+        commitment,
+        range_proof,
+        &tuid,
+    )
+    .map_err(to_js_err)?;
+    Ok(RewoundAmountShieldedOutput {
+        value: result.value,
+        blinding_factor: result.blinding_factor,
+    })
+}
+
+/// Rewind a FullShielded output.
+///
+/// Recovers value + blinding factor + token UID + asset blinding
+/// factor. The token UID is encoded inside the proof's rewindable
+/// message slot, so a single rewind returns all four. The
+/// `assetCommitment` argument is the on-chain blinded asset
+/// commitment for this output (33 bytes).
+#[wasm_bindgen(js_name = rewindFullShieldedOutput)]
+pub fn rewind_full_shielded_output(
+    private_key: &[u8],
+    ephemeral_pubkey: &[u8],
+    commitment: &[u8],
+    range_proof: &[u8],
+    asset_commitment: &[u8],
+) -> Result<RewoundFullShieldedOutput, JsValue> {
+    let result = crate::ecdh::rewind_full_shielded_output(
+        private_key,
+        ephemeral_pubkey,
+        commitment,
+        range_proof,
+        asset_commitment,
+    )
+    .map_err(to_js_err)?;
+    Ok(RewoundFullShieldedOutput {
+        value: result.value,
+        blinding_factor: result.blinding_factor,
+        token_uid: result.token_uid.to_vec(),
+        asset_blinding_factor: result.asset_blinding_factor.to_vec(),
+    })
 }
